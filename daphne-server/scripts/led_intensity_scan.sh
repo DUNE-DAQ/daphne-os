@@ -36,6 +36,8 @@ DAPHNE options:
   --set-as-dac                              Interpret bias and bias-control as DAC codes
                                             (default: volts)
   --pedestal ADC                            Recalibrate per bias and VGAIN (default: 8192)
+  --offset DAC                              Fixed channel OFFSET in 0..4095
+                                            (mutually exclusive with --pedestal)
   --plateau-margin ADC                      Signed ADC margin added to a confirmed pedestal
                                             plateau when the scan target is unreachable
   --plateau-diff ADC                        Maximum difference between interior plateau probes
@@ -202,10 +204,14 @@ confirm_scan() {
         printf '  Bias verification   nominal voltage and DAC readback\n'
     fi
     printf '  VGAIN (DAC)         %s\n' "${vgain_list[*]}"
-    printf '  Pedestal            %s ADC per bias and VGAIN\n' "$pedestal"
-    if [[ -n "$plateau_margin" ]]; then
-        printf '  Plateau margin      %s ADC\n' "$plateau_margin"
-        printf '  Plateau difference  %s ADC max\n' "${plateau_diff:-10}"
+    if [[ -n "$fixed_offset" ]]; then
+        printf '  Fixed OFFSET        %s DAC per bias and VGAIN\n' "$fixed_offset"
+    else
+        printf '  Pedestal            %s ADC per bias and VGAIN\n' "$pedestal"
+        if [[ -n "$plateau_margin" ]]; then
+            printf '  Plateau margin      %s ADC\n' "$plateau_margin"
+            printf '  Plateau difference  %s ADC max\n' "${plateau_diff:-10}"
+        fi
     fi
     printf '  Acquisition         %s waveforms/channel, %s samples, trigger %s\n' \
         "$waveform_count" "$waveform_length" "$trigger_source"
@@ -358,7 +364,7 @@ cleanup() {
 root_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 client_dir="$root_dir/client"
 python_bin="${PYTHON:-python3}"
-output_folder='' channels='' bias_control='' trim=0 pedestal=8192 plateau_margin='' plateau_diff=''
+output_folder='' channels='' bias_control='' trim=0 pedestal='' fixed_offset='' plateau_margin='' plateau_diff=''
 ip=127.0.0.1 port=9876 route=mezz/0 timeout_ms=30000
 waveform_count=1000 waveform_length=1024 trigger_source=external
 ssp_host=127.0.0.1 ssp_port=55001 ssp_config="$root_dir/configs/led_run_defaults.json"
@@ -392,6 +398,7 @@ while (( $# )); do
         --bias-control) bias_control="$2" ;;
         --trim) trim="$2" ;;
         --pedestal) pedestal="$2" ;;
+        --offset) fixed_offset="$2" ;;
         --plateau-margin) plateau_margin="$2" ;;
         --plateau-diff) plateau_diff="$2" ;;
         --ip) ip="$2" ;;
@@ -415,6 +422,15 @@ while (( $# )); do
     esac
     shift 2
 done
+
+if [[ -n "$fixed_offset" && -n "$pedestal" ]]; then
+    fail '--offset and --pedestal are mutually exclusive'
+fi
+if [[ -n "$fixed_offset" ]]; then
+    [[ "$fixed_offset" =~ ^[0-9]{1,4}$ ]] && (( 10#$fixed_offset <= 4095 )) ||
+        fail "offset must be an integer DAC code in 0..4095 (got '$fixed_offset')"
+fi
+pedestal="${pedestal:-8192}"
 
 [[ -n "$output_folder" && -n "$channels" && -n "$bias_control" ]] || fail 'provide --output-folder, --channels and --bias-control (see --help)'
 [[ -n "${axis_option[vgain]:-}" ]] || fail 'provide one VGAIN selector (see --help)'
@@ -592,22 +608,35 @@ for (( round = 0; round < bias_rounds; round += 1 )); do
             vgain_folder[$afe]="${bias_folder[$afe]}/vgain_$vgain"
             mkdir -- "${vgain_folder[$afe]}"
             config_log="${vgain_folder[$afe]}/config.txt"
-            printf 'vgain=%s\npedestal_target=%s\n' "$vgain" "$pedestal" > "$config_log"
-            if [[ -n "$plateau_margin" ]]; then
-                printf 'pedestal_plateau_margin=%s\n' "$plateau_margin" >> "$config_log"
-                printf 'pedestal_plateau_diff=%s\n' "${plateau_diff:-10}" >> "$config_log"
+            printf 'vgain=%s\n' "$vgain" > "$config_log"
+            if [[ -n "$fixed_offset" ]]; then
+                printf 'offset_requested=%s\noffset_units=DAC\n' "$fixed_offset" >> "$config_log"
+            else
+                printf 'pedestal_target=%s\n' "$pedestal" >> "$config_log"
+                if [[ -n "$plateau_margin" ]]; then
+                    printf 'pedestal_plateau_margin=%s\n' "$plateau_margin" >> "$config_log"
+                    printf 'pedestal_plateau_diff=%s\n' "${plateau_diff:-10}" >> "$config_log"
+                fi
             fi
             run_logged "$config_log" "configure AFE $afe VGAIN" \
                 "$python_bin" "$client_dir/protobuf_configure_vgain.py" "${common_args[@]}" -afe "$afe" -vgain_value "$vgain"
             read -r -a afe_channel_list <<< "${afe_channels[$afe]}"
-            run_logged "$config_log" "calibrate AFE $afe pedestal" \
-                "$python_bin" "$client_dir/protobuf_configure_pedestal_level.py" "${common_args[@]}" \
-                -channel "${afe_channel_list[@]}" --use-current-offset -target_pedestal "$pedestal" \
-                -method regula_falsi --auto -L "$waveform_length" "${pedestal_plateau_args[@]}"
+            if [[ -n "$fixed_offset" ]]; then
+                for channel in "${afe_channel_list[@]}"; do
+                    run_logged "$config_log" "configure channel $channel OFFSET" \
+                        "$python_bin" "$client_dir/protobuf_configure_offset.py" "${common_args[@]}" \
+                        --channel "$channel" --offset-value "$fixed_offset"
+                done
+            else
+                run_logged "$config_log" "calibrate AFE $afe pedestal" \
+                    "$python_bin" "$client_dir/protobuf_configure_pedestal_level.py" "${common_args[@]}" \
+                    -channel "${afe_channel_list[@]}" --use-current-offset -target_pedestal "$pedestal" \
+                    -method regula_falsi --auto -L "$waveform_length" "${pedestal_plateau_args[@]}"
+            fi
         done
         for afe in "${round_afes[@]}"; do
             read -r -a afe_channel_list <<< "${afe_channels[$afe]}"
-            run_logged "${vgain_folder[$afe]}/config.txt" "read back AFE $afe configuration after pedestal calibration" \
+            run_logged "${vgain_folder[$afe]}/config.txt" "read back AFE $afe configuration" \
                 "$python_bin" "$client_dir/protobuf_read_configuration.py" "${common_args[@]}" \
                 -channel "${afe_channel_list[@]}" -afe "$afe" --offset --trim --bias --vgain --bias-control --compact
         done
@@ -666,9 +695,9 @@ for (( round = 0; round < bias_rounds; round += 1 )); do
             show_progress
         done
 
-        # Keep the next bias/VGAIN transition and pedestal calibration in the dark.
+        # Keep the next bias/VGAIN transition and OFFSET configuration in the dark.
         if (( completed_points < total_points )); then
-            run_logged "$cleanup_log" 'disable SSP outputs before the next pedestal' \
+            run_logged "$cleanup_log" 'disable SSP outputs before the next configuration' \
                 "${ssp_run[@]}" "${ssp_run_args[@]}" --channel-mask 0 \
                 --pulse-bias-percent-270nm 0 --pulse-bias-percent-367nm 0
         fi

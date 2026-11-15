@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # Sweep DAPHNE V3 AFE bias (outer loop) and VGAIN (inner loop), calibrate the
-# channel pedestal at every point, and acquire waveforms.
+# channel pedestal or set a fixed OFFSET at every point, and acquire waveforms.
 
 print_help() {
     cat <<'EOF'
@@ -40,6 +40,8 @@ Configuration options:
                            without it they are interpreted as volts. TRIM and
                            VGAIN are always DAC codes.
   -pedestal VALUE          Target pedestal ADC code (default: 8192)
+  --offset DAC             Fixed channel OFFSET in 0..4095 during the scan
+                           (mutually exclusive with --pedestal)
   --plateau-margin ADC     Signed ADC margin added to a confirmed pedestal
                            plateau when the scan target is unreachable
   --plateau-diff ADC       Maximum difference between interior plateau probes
@@ -421,7 +423,12 @@ write_scan_metadata() {
     bias_csv=$(join_by_comma "${bias_array[@]}")
     vgain_csv=$(join_by_comma "${vgain_array[@]}")
     {
-        echo "format_version=2"
+        # Older readers must reject fixed-OFFSET plans instead of calibrating a pedestal.
+        if [[ -n "$fixed_offset" ]]; then
+            echo "format_version=3"
+        else
+            echo "format_version=2"
+        fi
         echo "status=$scan_status_text"
         echo "created_utc=$scan_created_utc"
         echo "updated_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -439,12 +446,16 @@ write_scan_metadata() {
             echo "bias_safe_min_mv=$bias_safe_min_mv"
             echo "bias_safe_max_mv=$bias_safe_max_mv"
         fi
-        echo "pedestal=$pedestal"
-        if [[ -n "$plateau_margin" ]]; then
-            echo "plateau_margin=$plateau_margin"
-        fi
-        if [[ -n "$plateau_diff" ]]; then
-            echo "plateau_diff=$plateau_diff"
+        if [[ -n "$fixed_offset" ]]; then
+            echo "offset=$fixed_offset"
+        else
+            echo "pedestal=$pedestal"
+            if [[ -n "$plateau_margin" ]]; then
+                echo "plateau_margin=$plateau_margin"
+            fi
+            if [[ -n "$plateau_diff" ]]; then
+                echo "plateau_diff=$plateau_diff"
+            fi
         fi
         echo "ip_addr=$ip_addr"
         echo "port=$port"
@@ -507,6 +518,7 @@ load_scan_metadata() {
             bias_safe_min_mv) saved_bias_min_mv="$value" ;;
             bias_safe_max_mv) saved_bias_max_mv="$value" ;;
             pedestal) pedestal="$value" ;;
+            offset) fixed_offset="$value" ;;
             plateau_margin) plateau_margin="$value" ;;
             plateau_diff) plateau_diff="$value" ;;
             ip_addr) ip_addr="$value" ;;
@@ -522,11 +534,15 @@ load_scan_metadata() {
         esac
     done < "$metadata_file"
 
-    if [[ ( "$format_version" != "1" && "$format_version" != "2" ) || -z "$channel_csv" || -z "$bias_csv" || -z "$vgain_csv" || -z "$scan_created_utc" ]]; then
+    if [[ ! "$format_version" =~ ^[123]$ || -z "$channel_csv" || -z "$bias_csv" || -z "$vgain_csv" || -z "$scan_created_utc" ]]; then
         fail "invalid or incomplete resume metadata: $metadata_file"
         return 1
     fi
-    if [[ "$format_version" == 2 ]]; then
+    if [[ "$format_version" == 3 && -z "$fixed_offset" ]]; then
+        fail "missing offset in resume metadata: $metadata_file"
+        return 1
+    fi
+    if [[ "$format_version" != 1 ]]; then
         for key in backend capture_mode force_acq pretrigger trigger_timeout_ms job_timeout_ms pressure_timeout_ms; do
             if [[ -z "${capture_settings[$key]+present}" ]]; then
                 fail "missing $key in resume metadata: $metadata_file"
@@ -665,10 +681,14 @@ confirm_scan_parameters() {
         echo "Safe bias window:     $bias_safe_min_mv..$bias_safe_max_mv mV effective"
     fi
     echo "VGAIN values (DAC):   ${vgain_array[*]}"
-    echo "Pedestal:             $pedestal ADC (regula_falsi, auto)"
-    if [[ -n "$plateau_margin" ]]; then
-        echo "Plateau margin:       $plateau_margin ADC"
-        echo "Plateau difference:   ${plateau_diff:-10} ADC max"
+    if [[ -n "$fixed_offset" ]]; then
+        echo "Fixed OFFSET:         $fixed_offset DAC"
+    else
+        echo "Pedestal:             $pedestal ADC (regula_falsi, auto)"
+        if [[ -n "$plateau_margin" ]]; then
+            echo "Plateau margin:       $plateau_margin ADC"
+            echo "Plateau difference:   ${plateau_diff:-10} ADC max"
+        fi
     fi
     echo "Waveforms / length:   $N / $L"
     echo "Connection:           $ip_addr:$port, route=$route, timeout=${timeout_ms}ms"
@@ -677,7 +697,9 @@ confirm_scan_parameters() {
     if [[ "$backend" == dma ]]; then
         echo "DMA data:             $capture_mode, P=$pretrigger, force_acq=$force_acq"
         echo "DMA deadlines (ms):   trigger=$trigger_timeout_ms, total=$job_timeout_ms, pressure=$pressure_timeout_ms"
-        echo "Pedestal acquisition: persistent, software, P=0, force_acq=$force_acq"
+        if [[ -z "$fixed_offset" ]]; then
+            echo "Pedestal acquisition: persistent, software, P=0, force_acq=$force_acq"
+        fi
     fi
     echo "Integrity check:      SHA-256 per point and for the complete scan"
     echo "Points:               $total_points total, $completed_points retained, $((total_points - completed_points)) to acquire"
@@ -790,7 +812,7 @@ scan_main() {
     local trigger_source_arg="" route="mezz/0" timeout_ms="30000"
     local backend=spybuffer capture_mode=persistent force_acq=false pretrigger=0
     local trigger_timeout_ms=10000 job_timeout_ms=0 pressure_timeout_ms=0 dma_option_seen=false
-    local pedestal="8192" plateau_margin="" set_as_dac=false legacy_software_trigger=false
+    local pedestal="" fixed_offset="" plateau_margin="" set_as_dac=false legacy_software_trigger=false
     local plateau_diff=""
     local resume_mode=false assume_yes=false config_option_seen=false
     local metadata_file="" metadata_afe="" scan_created_utc=""
@@ -852,6 +874,8 @@ scan_main() {
                 set_as_dac=true; config_option_seen=true; shift ;;
             -pedestal|--pedestal|-target_pedestal|--target-pedestal)
                 require_value "$@" || return 1; pedestal="$2"; config_option_seen=true; shift 2 ;;
+            --offset)
+                require_value "$@" || return 1; fixed_offset="$2"; config_option_seen=true; shift 2 ;;
             --plateau-margin)
                 require_value "$@" || return 1; plateau_margin="$2"; config_option_seen=true; shift 2 ;;
             --plateau-diff)
@@ -914,6 +938,16 @@ scan_main() {
         fi
         load_scan_metadata || return 1
     fi
+    if [[ -n "$fixed_offset" && -n "$pedestal" ]]; then
+        fail "--offset and --pedestal are mutually exclusive"
+        return 1
+    fi
+    if [[ -n "$fixed_offset" ]] &&
+        { [[ ! "$fixed_offset" =~ ^[0-9]{1,4}$ ]] || (( 10#$fixed_offset > 4095 )); }; then
+        fail "offset must be an integer DAC code in 0..4095 (got '$fixed_offset')"
+        return 1
+    fi
+    pedestal="${pedestal:-8192}"
 
     if [[ -z "$output_folder" || -z "$ip_addr" || -z "$port" || -z "$N" || -z "$L" || ${#channel_list[@]} -eq 0 ]]; then
         fail "missing required arguments: output folder, channel(s), IP, port, N and L are required"
@@ -1290,14 +1324,19 @@ scan_main() {
                 echo "trim_units=DAC"
                 echo "vgain_requested=$vgain"
                 echo "vgain_units=DAC"
-                echo "pedestal_target=$pedestal"
-                if [[ -n "$plateau_margin" ]]; then
-                    echo "pedestal_plateau_margin=$plateau_margin"
-                    echo "pedestal_plateau_diff=${plateau_diff:-10}"
+                if [[ -n "$fixed_offset" ]]; then
+                    echo "offset_requested=$fixed_offset"
+                    echo "offset_units=DAC"
+                else
+                    echo "pedestal_target=$pedestal"
+                    if [[ -n "$plateau_margin" ]]; then
+                        echo "pedestal_plateau_margin=$plateau_margin"
+                        echo "pedestal_plateau_diff=${plateau_diff:-10}"
+                    fi
+                    echo "pedestal_method=regula_falsi"
+                    echo "pedestal_mode=auto"
+                    echo "pedestal_initial_offset=current"
                 fi
-                echo "pedestal_method=regula_falsi"
-                echo "pedestal_mode=auto"
-                echo "pedestal_initial_offset=current"
                 echo "trigger_source=$trigger_source"
                 echo "backend=$backend"
                 if [[ "$backend" == dma ]]; then
@@ -1307,9 +1346,11 @@ scan_main() {
                     echo "trigger_timeout_ms=$trigger_timeout_ms"
                     echo "job_timeout_ms=$job_timeout_ms"
                     echo "pressure_timeout_ms=$pressure_timeout_ms"
-                    echo "pedestal_capture_mode=persistent"
-                    echo "pedestal_trigger_source=software"
-                    echo "pedestal_pretrigger=0"
+                    if [[ -z "$fixed_offset" ]]; then
+                        echo "pedestal_capture_mode=persistent"
+                        echo "pedestal_trigger_source=software"
+                        echo "pedestal_pretrigger=0"
+                    fi
                 fi
                 echo "route=$route"
                 echo "bias_mode=$bias_mode"
@@ -1324,15 +1365,23 @@ scan_main() {
             run_logged "$config_file" "configure VGAIN" \
                 "$python_bin" "$client_dir/protobuf_configure_vgain.py" "${vgain_args[@]}" || return 1
 
-            pedestal_args=("${common_connection_args[@]}" "${pedestal_backend_args[@]}" -channel "${channel_list[@]}" --use-current-offset -target_pedestal "$pedestal" -method regula_falsi --auto -L "$L")
-            if [[ -n "$plateau_margin" ]]; then
-                pedestal_args+=(--plateau-margin "$plateau_margin")
+            if [[ -n "$fixed_offset" ]]; then
+                for channel in "${channel_list[@]}"; do
+                    run_logged "$config_file" "configure channel $channel OFFSET" \
+                        "$python_bin" "$client_dir/protobuf_configure_offset.py" "${common_connection_args[@]}" \
+                        --channel "$channel" --offset-value "$fixed_offset" || return 1
+                done
+            else
+                pedestal_args=("${common_connection_args[@]}" "${pedestal_backend_args[@]}" -channel "${channel_list[@]}" --use-current-offset -target_pedestal "$pedestal" -method regula_falsi --auto -L "$L")
+                if [[ -n "$plateau_margin" ]]; then
+                    pedestal_args+=(--plateau-margin "$plateau_margin")
+                fi
+                if [[ -n "$plateau_diff" ]]; then
+                    pedestal_args+=(--plateau-diff "$plateau_diff")
+                fi
+                run_logged "$config_file" "configure pedestal OFFSETs" \
+                    "$python_bin" "$client_dir/protobuf_configure_pedestal_level.py" "${pedestal_args[@]}" || return 1
             fi
-            if [[ -n "$plateau_diff" ]]; then
-                pedestal_args+=(--plateau-diff "$plateau_diff")
-            fi
-            run_logged "$config_file" "configure pedestal OFFSETs" \
-                "$python_bin" "$client_dir/protobuf_configure_pedestal_level.py" "${pedestal_args[@]}" || return 1
 
             read_all_args=("${common_connection_args[@]}" -channel "${channel_list[@]}" -afe "$afe" --offset --trim --bias --vgain --bias-control --compact)
             if ! final_readback=$("$python_bin" "$client_dir/protobuf_read_configuration.py" "${read_all_args[@]}" 2>&1); then

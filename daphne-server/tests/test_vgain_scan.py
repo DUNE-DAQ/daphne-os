@@ -171,6 +171,35 @@ class VgainScanTests(unittest.TestCase):
         self.assertNotIn("--plateau-margin", calls[-1])
         self.assertNotIn("--plateau-diff", calls[-1])
 
+    def test_fixed_offset_reaches_selected_channels_and_survives_resume(self):
+        failed = self.run_scan("--offset", "0", env=dict(self.env, SCAN_TEST_FAIL="1"))
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertEqual(self.metadata()["format_version"], "3")
+        self.assertEqual(self.metadata()["offset"], "0")
+        self.assertNotIn("pedestal", self.metadata())
+        self.assert_ok(self.run_scan(resume=True))
+        calls = self.calls("protobuf_configure_offset.py")
+        self.assertEqual([row[row.index("--channel") + 1] for row in calls], ["0", "1"] * 3)
+        self.assertTrue(all(row[row.index("--offset-value") + 1] == "0" for row in calls))
+        restoration = self.calls("protobuf_configure_pedestal_level.py")
+        self.assertEqual(len(restoration), 2)
+        self.assertTrue(all(row[row.index("-target_pedestal") + 1] == "8192" for row in restoration))
+        config = (self.output / "vbias_0" / "vgain_1800" / "config.txt").read_text()
+        self.assertIn("offset_requested=0", config)
+        self.assertNotIn("pedestal_target=", config)
+
+    def test_offset_rejects_pedestal_and_invalid_dac_before_running_clients(self):
+        for args, error in (
+            (("--offset", "1200", "--pedestal", "8192"), "mutually exclusive"),
+            (("-target_pedestal", "8192", "--offset", "1200"), "mutually exclusive"),
+            (("--offset", "4096"), "0..4095"),
+        ):
+            with self.subTest(args=args):
+                result = self.run_scan(*args)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(error, result.stderr)
+                self.assertFalse(self.calls_file.exists())
+
     def test_rejects_invalid_trim_before_starting_any_client(self):
         for trim, error in (("[100]", "one value per selected channel"),
                             ("[100,,200]", "invalid integer list"),
