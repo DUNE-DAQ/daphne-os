@@ -7,13 +7,17 @@ Usage: bash scripts/led_intensity_scan.sh --output-folder DIR --channels '[0,1]'
     --bias-control VALUE (--vbias VALUE | --vbias-list LIST | --vbias-range RANGE |
                           --vbias-list-afeN LIST [--vbias-list-afeM LIST ...])
     (--vgain VALUE | --vgain-list LIST | --vgain-range RANGE)
-    (--pulse-bias-percent-range RANGE |
-     --pulse-bias-percent-270nm-list LIST --pulse-bias-percent-367nm-list LIST)
+    [--pulse-bias-percent-range RANGE |
+     (--pulse-bias-percent-270nm-list LIST | --pulse-bias-percent-270nm-range RANGE)
+     (--pulse-bias-percent-367nm-list LIST | --pulse-bias-percent-367nm-range RANGE)]
     [options]
 
 Ranges use [start,step,end] and include the end when it falls on a step.
 A shared LED range sets both wavelengths to the same code at each step.
-The two explicit lists are paired by index and must have equal length.
+Independent wavelength lists/ranges are paired by index. A single value is
+held fixed while the other wavelength sweeps. Omitted wavelengths use 0.
+Two sweeps must have equal length. The shared range is exclusive with all
+independent wavelength selectors.
 The SSP channel mask selects which outputs fire.
 With per-AFE selectors (--vbias-list-afeN or --vbias-range-afeN), supply
 one selector for each AFE represented in --channels. AFE N owns channels
@@ -52,6 +56,11 @@ SSP options:
   --ssp_channel-mask MASK                   Default: 1
   --ssp_pulse-mode MODE                     Default: single
   --ssp_pulse-width-ticks TICKS             Default: 1
+  --pulse-bias-percent-range RANGE          Shared range for both wavelengths
+  --pulse-bias-percent-270nm-list LIST       Explicit 270 nm codes (default: [0])
+  --pulse-bias-percent-270nm-range RANGE     270 nm [start,step,end]
+  --pulse-bias-percent-367nm-list LIST       Explicit 367 nm codes (default: [0])
+  --pulse-bias-percent-367nm-range RANGE     367 nm [start,step,end]
 EOF
 }
 
@@ -222,7 +231,8 @@ confirm_scan() {
     if [[ -n "$led_range" ]]; then
         printf '  LED range (both)    %s\n' "$led_range"
     else
-        printf '  LED 270 nm / 367 nm %s / %s\n' "$led_270_list" "$led_367_list"
+        printf '  LED 270 nm          %s %s\n' "${axis_option[led270]:-fixed}" "${axis_value[led270]:-0}"
+        printf '  LED 367 nm          %s %s\n' "${axis_option[led367]:-fixed}" "${axis_value[led367]:-0}"
     fi
     printf '  Captures            %s (%s bias rounds × %s VGAIN × %s LED)\n\n' \
         "$total_points" "$bias_rounds" "${#vgain_list[@]}" "${#led_folders[@]}"
@@ -369,7 +379,7 @@ ip=127.0.0.1 port=9876 route=mezz/0 timeout_ms=30000
 waveform_count=1000 waveform_length=1024 trigger_source=external
 ssp_host=127.0.0.1 ssp_port=55001 ssp_config="$root_dir/configs/led_run_defaults.json"
 ssp_channels=12 ssp_mask=1 ssp_mode=single ssp_width=1
-led_range='' led_270_list='' led_367_list=''
+led_range=''
 assume_yes=0 verbose=0 progress_inline=0 progress_open=0
 declare -A axis_option=() axis_value=()
 declare -a bias_window=() bias_units=() monitor_args=()
@@ -416,8 +426,8 @@ while (( $# )); do
         --ssp_pulse-mode) ssp_mode="$2" ;;
         --ssp_pulse-width-ticks) ssp_width="$2" ;;
         --pulse-bias-percent-range) led_range="$2" ;;
-        --pulse-bias-percent-270nm-list) led_270_list="$2" ;;
-        --pulse-bias-percent-367nm-list) led_367_list="$2" ;;
+        --pulse-bias-percent-270nm-list|--pulse-bias-percent-270nm-range) set_axis led270 "$1" "$2" ;;
+        --pulse-bias-percent-367nm-list|--pulse-bias-percent-367nm-range) set_axis led367 "$1" "$2" ;;
         *) fail "unknown option $1 (see --help)" ;;
     esac
     shift 2
@@ -506,17 +516,25 @@ mapfile -t vgain_list <<< "$values"
 require_unique VGAIN "${vgain_list[@]}"
 
 if [[ -n "$led_range" ]]; then
-    [[ -z "$led_270_list" && -z "$led_367_list" ]] || fail 'choose the shared LED range or the two LED lists'
+    [[ -z "${axis_option[led270]:-}" && -z "${axis_option[led367]:-}" ]] || fail 'choose the shared LED range or independent wavelength selectors'
     values=$(expand_values --pulse-bias-percent-range "$led_range" 4095) || exit 1
     mapfile -t led_270 <<< "$values"
     led_367=("${led_270[@]}")
 else
-    [[ -n "$led_270_list" && -n "$led_367_list" ]] || fail 'provide the shared LED range or both LED lists'
-    values=$(expand_values --pulse-bias-percent-270nm-list "$led_270_list" 4095) || exit 1
+    values=$(expand_values "${axis_option[led270]:---pulse-bias-percent-270nm-list}" "${axis_value[led270]:-0}" 4095) || exit 1
     mapfile -t led_270 <<< "$values"
-    values=$(expand_values --pulse-bias-percent-367nm-list "$led_367_list" 4095) || exit 1
+    values=$(expand_values "${axis_option[led367]:---pulse-bias-percent-367nm-list}" "${axis_value[led367]:-0}" 4095) || exit 1
     mapfile -t led_367 <<< "$values"
-    (( ${#led_270[@]} == ${#led_367[@]} )) || fail 'both LED lists must have equal length'
+    if (( ${#led_270[@]} == 1 )); then
+        for (( index = 1; index < ${#led_367[@]}; index += 1 )); do
+            led_270+=("${led_270[0]}")
+        done
+    elif (( ${#led_367[@]} == 1 )); then
+        for (( index = 1; index < ${#led_270[@]}; index += 1 )); do
+            led_367+=("${led_367[0]}")
+        done
+    fi
+    (( ${#led_270[@]} == ${#led_367[@]} )) || fail 'wavelength sweeps must have equal length or a single fixed value'
 fi
 led_folders=()
 for index in "${!led_270[@]}"; do
