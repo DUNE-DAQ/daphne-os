@@ -263,6 +263,9 @@ def main():
         default=None,
         help="ConfigureRequest.timeout_ms sent to server (default: use --timeout)",
     )
+    ap.add_argument("--xcorr-threshold", type=lambda s: int(s, 0), help="Signed 28-bit XCorr threshold encoded as bits 27:0")
+    ap.add_argument("--compensator", type=lambda s: int(s, 0), help="40-bit AFE compensation mask")
+    ap.add_argument("--inverters", type=lambda s: int(s, 0), help="40-bit input inversion mask")
     ap.add_argument("--dma", action="store_true", help="Configure the raw DMA backend")
     ap.add_argument("--skip-alignment", action="store_true", help="Configure DMA without legacy alignment; run the DMA eye scan separately")
     ap.add_argument("--full", action="store_true", help="Print full ConfigureResponse message")
@@ -311,6 +314,10 @@ def main():
     )
     add_identity_argument(ap, default=None)
     args = ap.parse_args()
+    controls = ((args.xcorr_threshold, 28), (args.compensator, 40), (args.inverters, 40))
+    for value, width in controls:
+        if value is not None and not 0 <= value < (1 << width):
+            ap.error(f"Self-trigger setting outside {width}-bit range")
     if args.dma and (not args.skip_alignment or args.align_afes):
         ap.error("--dma requires --skip-alignment; use scan_afe_delay_eye.py --dma --apply_best afterwards")
     if args.skip_alignment and not args.dma:
@@ -324,7 +331,9 @@ def main():
         from dma_client import DmaClient
         with V2Client(pb_high, args.host, args.port, timeout_ms=args.timeout,
                       identity=(args.identity + "-probe") if args.identity else "daphne-v2-client") as transport:
-            DmaClient(pb_high, transport.rpc).probe()
+            caps = DmaClient(pb_high, transport.rpc).probe()
+            if any(v is not None for v, _ in controls) and not (caps.gateware_capabilities & (1 << 16)):
+                ap.error("This DMA firmware does not support self-trigger traces")
 
     endpoint = f"tcp://{args.host}:{args.port}"
     ctx = zmq.Context.instance()
@@ -369,6 +378,13 @@ def main():
         lna_gain=lna_gain_val,
         lna_clamp=lna_clamp_val,
     )
+    if args.xcorr_threshold is not None:
+        # Keep the fallback consistent for an explicitly requested zero.
+        cfg.self_trigger_xcorr = cfg.self_trigger_threshold = args.xcorr_threshold
+    if args.compensator is not None:
+        cfg.compensator = args.compensator
+    if args.inverters is not None:
+        cfg.inverters = args.inverters
     if afe_bias_overrides:
         for afe in cfg.afes:
             if afe.id in afe_bias_overrides:

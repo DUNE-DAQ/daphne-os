@@ -157,7 +157,9 @@ int main(int argc, char* argv[]) {
     std::cout << "Monitoring period: " << monitor_period_ms << " ms\n";
   }
 
-  const auto handlers = daphne_sc::make_v2_handlers(gateware_mode, full_stream_mmio, dma_options.afe_readback_policy);
+  const auto handlers = daphne_sc::make_v2_handlers(
+      gateware_mode, full_stream_mmio, dma_options.afe_readback_policy,
+      daphne_sc::has_dma_selftrigger(identity));
   try { daphne_sc::run_router_server(context, bind_endpoint, daphne, handlers, server_opts); }
   catch (const std::exception& e) { std::cerr << "Router stopped: " << e.what() << '\n'; }
   stopping.store(true);

@@ -1,5 +1,6 @@
 #include "server_controller/dma_service.hpp"
 #include "server_controller/hardware_admission.hpp"
+#include "server_controller/devmem_mmio.hpp"
 #include "Daphne.hpp"
 #include "defines.hpp"
 #include "../../dma/afe_eye.hpp"
@@ -50,6 +51,19 @@ daphne::AfeDelaySweepResponse run_dma_eye_scan(
     saved.push_back({a, pl, fe->getDelay(pl), fe->getBitslip(pl),
         afe->getAFEFunction(pl, "SYNC_PATTERN"), afe->getAFEFunction(pl, "TEST_PATTERN_MODES")});
   }
+  // The ramp analysis needs all eight physical lanes, including trace lanes.
+  std::optional<DevMemWindowMmio32> mask;
+  uint32_t saved_mask = 0;
+  if (has_dma_selftrigger(identity)) {
+    mask.emplace(kTriggerMaskLow, sizeof(uint32_t));
+    saved_mask = mask->read32(kTriggerMaskLow);
+  }
+  auto set_mask = [&](uint32_t value) {
+    if (!mask) return;
+    mask->write32(kTriggerMaskLow, value);
+    if (mask->read32(kTriggerMaskLow) != value)
+      throw std::runtime_error("DMA eye scan trigger mask readback failed");
+  };
   bool touched = false;
   std::set<uint32_t> retained;
   auto restore = [&](bool keep) {
@@ -70,6 +84,7 @@ daphne::AfeDelaySweepResponse run_dma_eye_scan(
       attempt([&] { readback.check(s.afe, "SYNC_PATTERN restore", s.sync,
           afe->setAFEFunction(s.pl, "SYNC_PATTERN", s.sync), "sync restore mismatch"); });
     }
+    attempt([&] { set_mask(saved_mask); });
     const auto vtc = keep && !retained.empty() ? 0U : old_vtc;
     attempt([&] { if (fe->setEnableDelayVtc(vtc) != vtc) throw std::runtime_error("VTC restore mismatch"); });
     if (!failures.empty()) throw std::runtime_error("DMA scan restoration failed: " + failures);
@@ -87,6 +102,7 @@ daphne::AfeDelaySweepResponse run_dma_eye_scan(
   };
   try {
     touched = true;
+    set_mask(0);
     if (fe->setEnableDelayVtc(0) != 0) throw std::runtime_error("VTC disable mismatch");
     for (const auto& s : saved) {
       check();

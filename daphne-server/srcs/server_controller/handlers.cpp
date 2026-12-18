@@ -211,7 +211,7 @@ constexpr uint32_t OFF_BSY_HI = 0x10u;
 constexpr uint32_t OFF_FUL_LO = 0x14u;
 constexpr uint32_t OFF_FUL_HI = 0x18u;
 constexpr uint32_t MASK_28BIT = 0x0FFFFFFFu;
-constexpr uint32_t MASK_REG_LOW = 0x94000020u;
+constexpr uint32_t MASK_REG_LOW = kTriggerMaskLow;
 constexpr uint32_t MASK_REG_HIGH = 0x94000024u;
 }  // namespace trigregs
 
@@ -454,7 +454,7 @@ bool read_current_monitor_raw(const cmd_readCurrentMonitor& req,
   }
 }
 
-bool write_self_trigger_controls(const ConfigureRequest& cfg, std::string& response_msg) {
+bool write_self_trigger_controls(const ConfigureRequest& cfg, bool dma_traces, std::string& response_msg) {
   std::ostringstream out;
   bool ok = true;
 
@@ -462,7 +462,12 @@ bool write_self_trigger_controls(const ConfigureRequest& cfg, std::string& respo
     DevMem stuff(stuffregs::PHYS_BASE);
     stuff.map_memory(stuffregs::SPAN);
 
-    if (cfg.tp_conf() != 0) {
+    if (dma_traces) {
+      // Keep the ADC paths physical until all static settings have settled.
+      stuff.write_u32(kTriggerMaskLow - stuffregs::PHYS_BASE, 0);
+      if (stuff.read_u32(kTriggerMaskLow - stuffregs::PHYS_BASE) != 0)
+        throw std::runtime_error("DMA self-trigger disable failed");
+    } else if (cfg.tp_conf() != 0) {
       const uint64_t tp_conf = cfg.tp_conf();
       const uint32_t filter_output_sel = static_cast<uint32_t>(tp_conf & 0x3ULL);
       const uint32_t st_config = static_cast<uint32_t>((tp_conf >> 2) & 0x3FFFULL);
@@ -562,12 +567,15 @@ bool read_counters_raw(uint32_t base,
   return true;
 }
 
-bool write_trigger_thresholds(const ConfigureRequest& cfg, std::string& response_msg) {
+bool write_trigger_thresholds(const ConfigureRequest& cfg, bool dma_traces, std::string& response_msg) {
   std::ostringstream out;
   std::vector<uint32_t> channels;
   channels.reserve(static_cast<size_t>(cfg.channels_size()));
   for (const auto& ch_cfg : cfg.channels()) {
-    channels.push_back(ch_cfg.id());
+    // DMA requests have already been range-checked. Only the twelve
+    // instrumented sources have a CFD and a corresponding diagnostic lane.
+    if (!dma_traces || (ch_cfg.id() < 32 && (kDmaSelfTriggerSources & (1U << ch_cfg.id()))))
+      channels.push_back(ch_cfg.id());
   }
 
   if (channels.empty()) {
@@ -606,7 +614,9 @@ bool write_trigger_thresholds(const ConfigureRequest& cfg, std::string& response
     thr_mem.map_memory(span);
     for (const auto ch : channels) {
       const size_t off = static_cast<size_t>(ch) * trigregs::STRIDE + trigregs::OFF_THR;
-      thr_mem.write(off, std::vector<uint32_t>{thr_val});
+      thr_mem.write_u32(off, thr_val);
+      if (dma_traces && thr_mem.read_u32(off) != thr_val)
+        throw std::runtime_error("Threshold readback failed on channel " + std::to_string(ch));
     }
     out << "Trigger threshold 0x" << std::hex << thr_val << std::dec << " written to channels:";
     for (const auto ch : channels) out << " " << ch;
@@ -631,7 +641,9 @@ bool write_trigger_thresholds(const ConfigureRequest& cfg, std::string& response
   try {
     DevMem mlow(trigregs::MASK_REG_LOW);
     mlow.map_memory(4);
-    mlow.write(0, std::vector<uint32_t>{mask_low});
+    mlow.write_u32(0, mask_low);
+    if (dma_traces && mlow.read_u32(0) != mask_low)
+      throw std::runtime_error("DMA self-trigger mask readback failed");
     out << "Trigger enable LOW @ 0x" << std::hex << trigregs::MASK_REG_LOW << " = 0x" << mask_low
         << std::dec << ".\n";
   } catch (const std::exception& e) {
@@ -738,6 +750,7 @@ bool configureDaphne(const ConfigureRequest& requested_cfg,
                      GatewareMode mode,
                      Mmio32* full_stream_mmio,
                      AfeReadbackPolicy afe_readback_policy,
+                     bool dma_selftrigger,
                      std::string& response_str) {
   AfeReadbackVerifier readback(afe_readback_policy, "configuration");
   try {
@@ -802,22 +815,16 @@ bool configureDaphne(const ConfigureRequest& requested_cfg,
       out << "Config reset/powercycle skipped (DAPHNE_SKIP_CONFIG_RESET set).\n";
     }
 
-    if (mode == GatewareMode::kSelfTrigger) {
-      {
-        std::string thr_msg;
-        const bool thr_ok = write_trigger_thresholds(requested_cfg, thr_msg);
-        ok_all = ok_all && thr_ok;
-        out << "[TRIGGER_THRESHOLDS]\n" << thr_msg;
-      }
-
-      {
-        std::string st_msg;
-        const bool st_ok = write_self_trigger_controls(requested_cfg, st_msg);
-        ok_all = ok_all && st_ok;
-        out << "[SELF_TRIGGER_CONTROL]\n" << st_msg;
-      }
-    }
-    if (mode == GatewareMode::kRawDma)
+    const bool traces = mode == GatewareMode::kRawDma && dma_selftrigger;
+    if (mode == GatewareMode::kSelfTrigger || traces) {
+      std::string controls, thresholds;
+      const bool controls_ok = write_self_trigger_controls(requested_cfg, traces, controls);
+      out << "[SELF_TRIGGER_CONTROL]\n" << controls;
+      if (traces && !controls_ok) throw std::runtime_error("DMA self-trigger controls failed");
+      const bool thresholds_ok = write_trigger_thresholds(requested_cfg, traces, thresholds);
+      out << "[TRIGGER_THRESHOLDS]\n" << thresholds;
+      ok_all = ok_all && controls_ok && thresholds_ok;
+    } else if (mode == GatewareMode::kRawDma)
       out << "[SELF_TRIGGER_CONTROL] inactive/ignored for raw DMA: thresholds, tp_conf, compensator and inverters.\n";
 
     for (const ChannelConfig& ch_config : requested_cfg.channels()) {
@@ -2567,7 +2574,7 @@ std::string serialize_error_with_success_field(Msg& msg, const std::string& err)
 std::unordered_map<daphne::MessageTypeV2, V2Handler> make_v2_handlers(
     GatewareMode mode,
     std::shared_ptr<Mmio32> full_stream_mmio,
-    AfeReadbackPolicy afe_readback_policy) {
+    AfeReadbackPolicy afe_readback_policy, bool dma_selftrigger) {
   using daphne::MessageTypeV2;
 
   if (mode != GatewareMode::kRawDma && afe_readback_policy != AfeReadbackPolicy::kStrict)
@@ -2631,7 +2638,7 @@ std::unordered_map<daphne::MessageTypeV2, V2Handler> make_v2_handlers(
   };
 
   handlers[daphne::MT2_CONFIGURE_FE_REQ] =
-      [mode, full_stream_mmio, afe_readback_policy](const std::string& in, std::string& out, Daphne& d) {
+      [mode, full_stream_mmio, afe_readback_policy, dma_selftrigger](const std::string& in, std::string& out, Daphne& d) {
     ConfigureRequest req;
     ConfigureResponse resp;
     if (!req.ParseFromString(in)) {
@@ -2642,7 +2649,7 @@ std::unordered_map<daphne::MessageTypeV2, V2Handler> make_v2_handlers(
     }
 
     std::string msg;
-    const bool ok = configureDaphne(req, d, mode, full_stream_mmio.get(), afe_readback_policy, msg);
+    const bool ok = configureDaphne(req, d, mode, full_stream_mmio.get(), afe_readback_policy, dma_selftrigger, msg);
 
     resp.set_success(ok);
     resp.set_message(msg);

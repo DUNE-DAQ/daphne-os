@@ -19,6 +19,7 @@ using V2Handler = std::function<void(const std::string& req_payload, std::string
 std::unordered_map<daphne::MessageTypeV2, V2Handler> make_v2_handlers(
     GatewareMode mode,
     std::shared_ptr<Mmio32> full_stream_mmio = nullptr,
-    AfeReadbackPolicy afe_readback_policy = AfeReadbackPolicy::kStrict);
+    AfeReadbackPolicy afe_readback_policy = AfeReadbackPolicy::kStrict,
+    bool dma_selftrigger = false);
 
 }  // namespace daphne_sc

@@ -277,6 +277,13 @@ void TestFullStreamSafeActivationSequence() {
 
 void TestCounterCapability() {
   using namespace daphne_sc;
+  GatewareIdentity id{kGatewareIdentityMagic, kGatewareAbiV2, 3, 0x630a9da, 0x5f0};
+  Require(!has_dma_selftrigger(id), "ordinary DMA leaves THRESH untouched");
+  id.capabilities |= 1U << 16;
+  Require(has_dma_selftrigger(id), "DMA trace firmware admits threshold writes");
+  Require(!supports_trigger_counters(GatewareMode::kRawDma), "DMA never enables TCount");
+  id.variant = 1;
+  Require(!has_dma_selftrigger(id), "trace capability applies only to DMA");
   Require(supports_trigger_counters(GatewareMode::kSelfTrigger),
           "self-trigger exposes trigger counters");
   Require(!supports_trigger_counters(GatewareMode::kFullStream),

@@ -20,6 +20,9 @@ constexpr uint64_t kGatewareIdentityVariantAddress = 0x940000F8ULL;
 constexpr uint64_t kGatewareIdentityBuildAddress = 0x940000FCULL;
 constexpr uint64_t kGatewareCapabilitiesAddress = 0x940000E0ULL;
 constexpr uint32_t kGatewareAfeDmaCapability = 1U << 4;
+constexpr uint32_t kDmaSelfTriggerCapability = 1U << 16;
+constexpr uint32_t kDmaSelfTriggerSources = 0x003C0F0FU;
+constexpr uint32_t kTriggerMaskLow = 0x94000020U;
 constexpr uint32_t kGatewareIdentityMagic = 0x44415048U;
 constexpr uint32_t kGatewareAbiV2 = 0x00020000U;
 constexpr uint32_t kGatewareBuildIdUpperNibbleMask = 0xF0000000U;
@@ -49,6 +52,11 @@ struct GatewareIdentity {
   uint32_t build_id = 0;
   uint32_t capabilities = 0;
 };
+
+inline bool has_dma_selftrigger(const GatewareIdentity& id) noexcept {
+  return id.variant == static_cast<uint32_t>(GatewareMode::kRawDma) &&
+         (id.capabilities & kDmaSelfTriggerCapability);
+}
 
 struct RegisterWrite {
   uint64_t address = 0;
