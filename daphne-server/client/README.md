@@ -4,6 +4,45 @@ Use Python 3.10 or newer. The requirements include the transport, protobuf
 compiler/runtime, analysis tools, and the Qt oscilloscope dependencies.
 Run the following commands from `daphne-server/`.
 
+## ColdBox XCorr threshold scan
+
+Use the updated server for both ST profiles and regenerate the Python bindings.
+The register RPC uses the names and field widths in `srcs/FpgaRegDict.cpp`.
+It accepts `selfTriggerThreshold_0` through `selfTriggerThreshold_39` (instrumented
+sources only on DMA-ST) and the Low/High registers for `triggerEnable`,
+`selfTriggerCompensatorEnable` and `selfTriggerInvertEnable`. Values are unsigned
+register encodings. The 28-bit threshold is interpreted as signed by the FPGA.
+For example, the following commands read CH16 and then write it only if its
+previous value was 0x5000. A standalone write persists.
+
+```bash
+python3 client/fpga_register.py selfTriggerThreshold_16
+python3 client/fpga_register.py selfTriggerThreshold_16 --expect 0x5000 --write 0x4800
+```
+
+Configure and align the AFEs once before the scan. Use one client at a time.
+The default endpoint is 127.0.0.1 port 40001, route `mezz/0`. Use `--dry-run`
+to preview without contacting the board. Examples for spybuffer-ST (a95e9e9)
+and persistent DMA-ST (6ba8480) follow.
+
+```bash
+python3 ../scripts/xcorr_threshold_scan.py --channels 16,17,18,19 \
+  --thresholds 0x3000 0x4000 0x5000 -N 100 -L 2048 --output runs/spy_threshold
+python3 ../scripts/xcorr_threshold_scan.py --dma --range 0x2000 0x6000 0x1000 \
+  -N 10 -L 100000 --pretrigger 50000 --output runs/dma_threshold
+```
+
+The range order is START STOP STEP, inclusive when the step reaches STOP.
+The default trigger is software. Pass `--trigger-source timing` or
+`--trigger-source external` for hardware events. Use `--force-acq` only for an
+intentionally unverified DMA alignment. By default the scan captures sources
+0–3, 8–11 and 16–19 with their CFD lanes (+4) in each event. Each point has
+`channel_<n>.dat` files (ADC14 in little-endian uint16), `config.txt` for
+MATLAB and the usual DMA metadata when applicable. Incomplete points retain
+`.partial`. Original thresholds and the spy trigger source are saved in
+`scan_metadata.json`. The client attempts restoration on completion or error.
+After loss of connectivity, check these values before resuming.
+
 ## Client identities
 
 ZeroMQ clients accept `--identity NAME` and the alias `-identity NAME`, including

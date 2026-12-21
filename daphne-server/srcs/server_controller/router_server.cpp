@@ -107,10 +107,11 @@ void run_router_server(zmq::context_t& ctx,
         continue;
       }
       const int t = static_cast<int>(req.type());
-      // All writes, resets, clocks, power and manual timing invalidate evidence,
-      // including requests that fail after a partial hardware update.
+      // The named register RPC is restricted to digital self-trigger words.
+      // It cannot change ADC format, timing, power or alignment.
       const bool read_only = (t >= 224 && t <= 246) || t == 304 || t == 322 || t == 404 || t == 408;
-      if (!read_only) options.dma->invalidate(t == 200 || t == 248 || t == 250 || t == 252,
+      if (!read_only && req.type() != daphne::MT2_REGISTER_ACCESS_REQ)
+        options.dma->invalidate(t == 200 || t == 248 || t == 250 || t == 252,
                                              affected_afe_mask(req.type(), req.payload()));
     } else if (req.type() == daphne::MT2_ACQUISITION_CAPABILITIES_REQ) {
       daphne::AcquisitionCapabilitiesResponse response;
@@ -118,6 +119,10 @@ void run_router_server(zmq::context_t& ctx,
       response.set_backend(daphne::ACQUISITION_SPYBUFFER);
       response.add_available_backends(daphne::ACQUISITION_SPYBUFFER);
       response.set_maximum_samples(2048);
+      if (handlers.count(daphne::MT2_REGISTER_ACCESS_REQ)) {
+        response.set_register_access_supported(true);
+        response.set_gateware_build_id(options.gateware_build_id);
+      }
       send_to(router, client_id, v2::make_response(req, daphne::MT2_ACQUISITION_CAPABILITIES_RESP,
               response.SerializeAsString()).SerializeAsString());
       continue;

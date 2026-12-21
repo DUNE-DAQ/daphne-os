@@ -268,6 +268,23 @@ message AcquisitionCapabilitiesResponse {
   uint64 session_pool_bytes = 29; uint64 session_route_bytes = 30;
   bool force_acquisition_supported = 31;
   bool skip_ramp_verification_supported = 32;
+  bool register_access_supported = 33;
+}
+
+// Named FPGA words from FpgaRegDict. Absence of write_value means read.
+message RegisterOperation {
+  string name = 1;
+  optional uint32 write_value = 2;
+  optional uint32 expected_value = 3;
+}
+message RegisterAccessRequest {
+  uint32 expected_build_id = 1;
+  repeated RegisterOperation operations = 2;
+}
+message RegisterAccessResponse {
+  bool success = 1;
+  string message = 2;
+  map<string, uint32> values = 3;
 }
 enum DmaJobState {
   DMA_JOB_IDLE = 0; DMA_JOB_RUNNING = 1; DMA_JOB_READY = 2;
@@ -557,6 +574,7 @@ enum MessageTypeV2 {
   MT2_DMA_READ_REQ = 342; MT2_DMA_READ_RESP = 343;
   MT2_DMA_CONTROL_REQ = 344; MT2_DMA_CONTROL_RESP = 345;
   MT2_DMA_SCAN_REQ = 346; MT2_DMA_SCAN_RESP = 347;
+  MT2_REGISTER_ACCESS_REQ = 348; MT2_REGISTER_ACCESS_RESP = 349;
   
   // HD Mezzanine-specific commands
   MT2_SET_HDMEZZ_BLOCK_ENABLE_REQ   = 400;   MT2_SET_HDMEZZ_BLOCK_ENABLE_RESP = 401;

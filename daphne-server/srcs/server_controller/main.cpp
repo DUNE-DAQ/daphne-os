@@ -18,6 +18,7 @@
 #include "server_controller/gateware.hpp"
 #include "server_controller/hardware_admission.hpp"
 #include "server_controller/handlers.hpp"
+#include "server_controller/register_access.hpp"
 #include "server_controller/monitoring.hpp"
 #include "server_controller/router_server.hpp"
 #include "server_controller/dma_service.hpp"
@@ -157,9 +158,25 @@ int main(int argc, char* argv[]) {
     std::cout << "Monitoring period: " << monitor_period_ms << " ms\n";
   }
 
-  const auto handlers = daphne_sc::make_v2_handlers(
+  auto handlers = daphne_sc::make_v2_handlers(
       gateware_mode, full_stream_mmio, dma_options.afe_readback_policy,
       daphne_sc::has_dma_selftrigger(identity));
+  server_opts.gateware_build_id = identity.build_id;
+  if (gateware_mode == daphne_sc::GatewareMode::kSelfTrigger || daphne_sc::has_dma_selftrigger(identity)) {
+    handlers.emplace(daphne::MT2_REGISTER_ACCESS_REQ,
+        [identity, gateware_mode](const std::string& in, std::string& out, Daphne&) {
+          daphne::RegisterAccessRequest request;
+          daphne::RegisterAccessResponse response;
+          try {
+            if (!request.ParseFromString(in)) throw std::invalid_argument("Bad register request");
+            daphne_sc::require_live_gateware(identity, gateware_mode);
+            daphne_sc::DevMemWindowMmio32 stuff(0x94000000ULL, 0x100);
+            daphne_sc::DevMemWindowMmio32 thresholds(daphne_sc::kSelfTriggerBaseAddress, 40 * 0x20);
+            response = daphne_sc::access_registers(request, identity, stuff, thresholds);
+          } catch (const std::exception& e) { response.set_message(e.what()); }
+          out = response.SerializeAsString();
+        });
+  }
   try { daphne_sc::run_router_server(context, bind_endpoint, daphne, handlers, server_opts); }
   catch (const std::exception& e) { std::cerr << "Router stopped: " << e.what() << '\n'; }
   stopping.store(true);

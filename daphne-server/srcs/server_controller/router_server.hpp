@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <atomic>
 #include <string>
 #include <unordered_map>
@@ -21,6 +22,7 @@ struct RouterServerOptions {
   bool immediate = true;
   size_t max_envelope_bytes = 4 * 1024 * 1024;
   DmaService* dma = nullptr;
+  uint32_t gateware_build_id = 0;
   const std::atomic<bool>* stop = nullptr;
 };
 

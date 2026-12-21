@@ -49,6 +49,7 @@ daphne::AcquisitionCapabilitiesResponse DmaService::capabilities(uint32_t maximu
   const bool extended = maximum_revision >= 2;
   r.set_success(true); r.set_protocol_revision(extended ? 2 : 1); r.set_backend(daphne::ACQUISITION_DMA);
   r.set_force_acquisition_supported(true); r.set_skip_ramp_verification_supported(true);
+  r.set_register_access_supported(has_dma_selftrigger(identity_));
   if (maximum_revision >= 3) r.set_protocol_revision(3);
   r.add_available_backends(daphne::ACQUISITION_DMA);
   r.add_dma_trigger_sources(daphne::DMA_TRIGGER_SOFTWARE);

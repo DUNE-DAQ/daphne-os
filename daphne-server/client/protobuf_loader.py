@@ -43,7 +43,8 @@ def _has_dma_fields(source):
     return False
 
 
-def load_protobuf_modules(require_trigger_source=False, require_synthetic_sipm=False, require_dma=False):
+def load_protobuf_modules(require_trigger_source=False, require_synthetic_sipm=False, require_dma=False,
+                          require_register_access=False):
     candidates = []
     configured = os.environ.get("DAPHNE_PROTO_PYTHON_DIR")
     if configured:
@@ -58,6 +59,8 @@ def load_protobuf_modules(require_trigger_source=False, require_synthetic_sipm=F
     visited = set()
     errors = []
     required_tokens = []
+    if require_register_access:
+        required_tokens.extend(("MT2_REGISTER_ACCESS_REQ", "RegisterAccessResponse"))
     if require_dma:
         required_tokens.extend(("DmaAcquireRequest", "DmaReadResponse", "AcquisitionCapabilitiesResponse", "MT2_DMA_SCAN_REQ"))
     if require_trigger_source:
